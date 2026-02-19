@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     maybe_init_distributed_environment_and_model_parallel,
     model_parallel_is_initialized,
+    get_lp_group,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
@@ -77,6 +78,8 @@ class GPUWorker:
         self.sp_cpu_group = self.sp_group.cpu_group
         self.tp_group = get_tp_group()
         self.tp_cpu_group = self.tp_group.cpu_group
+        self.lp_group = get_lp_group()
+        self.lp_cpu_group = self.lp_group.cpu_group
 
         self.cfg_group = get_cfg_group()
         self.cfg_cpu_group = self.cfg_group.cpu_group
@@ -97,6 +100,7 @@ class GPUWorker:
             ulysses_degree=self.server_args.ulysses_degree,
             ring_degree=self.server_args.ring_degree,
             sp_size=self.server_args.sp_degree,
+            lp_size=self.server_args.lp_size,
             dp_size=self.server_args.dp_size,
             distributed_init_method=f"tcp://127.0.0.1:{self.master_port}",
             dist_timeout=self.server_args.dist_timeout,

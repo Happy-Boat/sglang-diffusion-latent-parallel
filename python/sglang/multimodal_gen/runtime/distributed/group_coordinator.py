@@ -28,12 +28,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     suppress_stdout,
 )
 
-try:
-    import torch_musa  # noqa: F401
-    from torch_musa.core.device import synchronize
-except ModuleNotFoundError:
-    pass
-
 logger = init_logger(__name__)
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
@@ -435,9 +429,10 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return obj
-        if self.shm_broadcaster is not None:
-            assert src == 0, "Shared memory broadcaster only supports src=0"
-            return self.shm_broadcaster.broadcast_object(obj)
+        # TODO: Implement shared memory broadcaster for efficient intra-node communication.
+        # if self.shm_broadcaster is not None:
+        #     assert src == 0, "Shared memory broadcaster only supports src=0"
+        #     return self.shm_broadcaster.broadcast_object(obj)
         if self.rank_in_group == src:
             torch.distributed.broadcast_object_list(
                 [obj], src=self.ranks[src], group=self.cpu_group
@@ -1220,3 +1215,157 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.ulysses_rank = torch.distributed.get_rank(self.ulysses_group)
         self.ring_world_size = torch.distributed.get_world_size(self.ring_group)
         self.ring_rank = torch.distributed.get_rank(self.ring_group)
+
+class LatentParallelGroupCoordinator(GroupCoordinator):
+    def __init__(
+        self,
+        group_ranks: List[List[int]],
+        local_rank: int,
+        torch_distributed_backend: Union[str, Backend],
+        group_name: str | None = None,
+    ):
+        super().__init__(
+            group_ranks=group_ranks,
+            local_rank=local_rank,
+            torch_distributed_backend=torch_distributed_backend,
+            group_name=group_name,
+        )
+        self.lp_world_size = torch.distributed.get_world_size(self.device_group)
+        self.lp_rank = torch.distributed.get_rank(self.device_group)
+
+
+    def scatter_latents(
+        self,
+        sharded_latents: Optional[torch.Tensor] = None,
+        src: int = 0,
+        async_op: bool = False
+    ) -> torch.Tensor:
+        """
+        Scatter the full sharded tensor of shape [K, B, C, T', H', W'] from the source rank
+        to all ranks in the latent parallel group. Each rank receives its own slice
+        of shape [B, C, T', H', W'].
+
+        Args:
+            sharded_latents (Optional[torch.Tensor]):
+                Provided only when the caller is the source rank. Must be a tensor
+                of shape [K, B, C, T', H', W'] where K == self.lp_world_size.
+            src (int, optional):
+                The local rank (within the group) that holds the full tensor.
+                Defaults to 0.
+            async_op (bool, optional):
+                Whether to perform the scatter asynchronously. If True, the caller
+                is responsible for ensuring synchronization (e.g., via a work handle
+                or barrier). Since this function directly returns the received tensor,
+                it is recommended to keep it False for correctness.
+
+        Returns:
+            torch.Tensor:
+                The local slice on the current rank, with shape [B, C, T', H', W'].
+
+        Raises:
+            RuntimeError: If world_size == 1 and sharded_latents is not provided.
+            AssertionError: If the source rank provides a tensor whose first dimension
+                            does not match the group size.
+        """
+        # Single GPU case: return the squeezed tensor if provided, otherwise error.
+        if self.lp_world_size == 1:
+            if sharded_latents is not None:
+                return sharded_latents.squeeze(0)
+            raise RuntimeError("When world_size=1, sharded_latents must be provided.")
+
+        assert 0 <= src < self.lp_world_size, f"src {src} out of range [0, {self.lp_world_size})"
+
+        # 1. Broadcast shape and dtype metadata from the source rank.
+        if self.lp_rank == src:
+            assert sharded_latents is not None, f"Rank {src} must provide sharded_latents."
+            assert sharded_latents.shape[0] == self.lp_world_size, \
+                f"First dim ({sharded_latents.shape[0]}) != world_size ({self.lp_world_size})"
+            metadata = (sharded_latents.shape[1:], sharded_latents.dtype)
+            self.broadcast_object(metadata, src=src)
+        else:
+            metadata = self.broadcast_object(None, src=src)
+
+        local_shape, dtype = metadata
+
+        # 2. Create receive buffer on all ranks.
+        recv_tensor = torch.empty(local_shape, dtype=dtype, device=self.device)
+
+        # 3. Perform the scatter operation.
+        if self.lp_rank == src:
+            # Source rank builds the scatter list: each slice must be contiguous.
+            scatter_list = [
+                sharded_latents[i].contiguous() for i in range(self.lp_world_size)
+            ]
+        else:
+            scatter_list = None
+
+        torch.distributed.scatter(
+            recv_tensor,
+            scatter_list=scatter_list,
+            src=self.ranks[src],          # global rank of the source
+            group=self.device_group,
+            async_op=async_op
+        )
+
+        return recv_tensor
+
+
+    def gather_latents(
+        self,
+        local_latent: torch.Tensor,
+        dst: Optional[int] = None,
+        async_op: bool = False
+    ) -> Optional[torch.Tensor]:
+        """
+        Gather local tensors of shape [B, C, T', H', W'] from all ranks in the latent
+        parallel group. If dst is None, performs an all-gather so every rank receives
+        the full tensor of shape [K, B, C, T', H', W']. If dst is specified, only that
+        rank receives the full tensor; others return None.
+
+        Args:
+            local_latent (torch.Tensor): Local slice on the current rank, shape [B, C, T', H', W'].
+            dst (Optional[int]): Target rank index within the group. If None, all-gather is used.
+            async_op (bool, optional): Whether to perform the operation asynchronously.
+
+        Returns:
+            Optional[torch.Tensor]: Full tensor on the destination rank(s), or None on non-destination
+                                    ranks when dst is specified. If dst is None, all ranks receive
+                                    the full tensor.
+        """
+        if self.lp_world_size == 1:
+            return local_latent.unsqueeze(0)
+
+        if dst is not None:
+            assert 0 <= dst < self.lp_world_size, f"dst {dst} out of range [0, {self.lp_world_size})"
+
+        if dst is None:
+            # All-gather mode
+            gathered_list = [torch.empty_like(local_latent) for _ in range(self.lp_world_size)]
+            torch.distributed.all_gather(
+                gathered_list,
+                local_latent,
+                group=self.device_group,
+                async_op=async_op
+            )
+
+            # For simplicity, if async_op=True, user must synchronize. We'll ignore work handle here.
+            return torch.stack(gathered_list, dim=0)
+        else:
+            # Gather to specific rank
+            if self.lp_rank == dst:
+                gather_list = [torch.empty_like(local_latent) for _ in range(self.lp_world_size)]
+            else:
+                gather_list = None
+
+            torch.distributed.gather(
+                local_latent,
+                gather_list,
+                dst=self.ranks[dst],
+                group=self.device_group,
+                async_op=async_op
+            )
+
+            if self.lp_rank == dst:
+                return torch.stack(gather_list, dim=0)
+            else:
+                return None

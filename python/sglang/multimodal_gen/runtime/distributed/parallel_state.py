@@ -54,6 +54,7 @@ from .group_coordinator import (
     GroupCoordinator,
     PipelineGroupCoordinator,
     SequenceParallelGroupCoordinator,
+    LatentParallelGroupCoordinator,
     get_local_torch_device,
 )
 
@@ -64,6 +65,7 @@ _TP: Optional[GroupCoordinator] = None
 _SP: Optional[SequenceParallelGroupCoordinator] = None
 _PP: Optional[PipelineGroupCoordinator] = None
 _CFG: Optional[GroupCoordinator] = None
+_LP: Optional[LatentParallelGroupCoordinator] = None
 _DP: Optional[GroupCoordinator] = None
 _DIT: Optional[GroupCoordinator] = None
 _VAE: Optional[GroupCoordinator] = None
@@ -146,7 +148,7 @@ def init_parallel_group_coordinator(
     **kwargs,
 ) -> GroupCoordinator:
     """
-    Returns a Group Coordinator for the given parallel mode
+    Returns a Group Coordinator for the given parallel mode.
     """
     assert parallel_mode in [
         "data",
@@ -154,6 +156,7 @@ def init_parallel_group_coordinator(
         "tensor",
         "sequence",
         "classifier_free_guidance",
+        "latent"
     ], f"parallel_mode {parallel_mode} is not supported"
     if parallel_mode == "pipeline":
         return PipelineGroupCoordinator(
@@ -170,31 +173,29 @@ def init_parallel_group_coordinator(
             group_name="sp_group",
             **kwargs,
         )
+    elif parallel_mode == "latent":
+        return LatentParallelGroupCoordinator(
+            group_ranks=group_ranks,
+            local_rank=local_rank,
+            torch_distributed_backend=backend,
+            group_name="lp_group",
+        )
     else:
-        # fallback to GroupCoordinator
+        # fallback to GroupCoordinator for other parallel modes
+        short_form = {
+            "data": "dp",
+            "pipeline": "pp",
+            "tensor": "tp",
+            "sequence": "sp",
+            "classifier_free_guidance": "cfg",
+            "latent": "lp"
+        }
         return GroupCoordinator(
             group_ranks=group_ranks,
             local_rank=local_rank,
             torch_distributed_backend=backend,
-            group_name="cfg_group",
+            group_name=f"{short_form.get(parallel_mode, parallel_mode)}_group",
         )
-
-
-# def init_parallel_group_coordinator(
-#     group_ranks: list[list[int]],
-#     local_rank: int,
-#     backend: str,
-#     use_message_queue_broadcaster: bool = False,
-#     group_name: str | None = None,
-# ) -> GroupCoordinator:
-#     return GroupCoordinator(
-#         group_ranks=group_ranks,
-#         local_rank=local_rank,
-#         torch_distributed_backend=backend,
-#         use_device_communicator=True,
-#         use_message_queue_broadcaster=use_message_queue_broadcaster,
-#         group_name=group_name,
-#     )
 
 
 _TP: GroupCoordinator | None = None
@@ -316,6 +317,7 @@ def initialize_model_parallel(
     tensor_parallel_degree: int = 1,
     pipeline_parallel_degree: int = 1,
     vae_parallel_size: int = 0,
+    latent_parallel_degree: int = 1,
     backend: Optional[str] = None,
 ) -> None:
     """
@@ -329,6 +331,8 @@ def initialize_model_parallel(
         ring_degree: number of GPUs used for ring sequence parallelism.
         tensor_parallel_degree: number of GPUs used for tensor parallelism.
         pipeline_parallel_degree: number of GPUs used for pipeline parallelism.
+        vae_parallel_size: number of GPUs used for VAE parallelism.
+        latent_parallel_degree: number of GPUs used for latent parallelism.
         backend: distributed backend of pytorch collective comm.
 
     Let's say we have a total of 16 GPUs denoted by g0 ... g15 and we
@@ -356,6 +360,11 @@ def initialize_model_parallel(
     are on the same DGX box. For example if we are using 2 DGX-1 boxes
     with a total of 16 GPUs, rank 0 to 7 belong to the first box and
     ranks 8 to 15 belong to the second box.
+
+    If latent parallelism is added (lp=2), the total becomes
+    dp * cfg * sp * pp * lp = 32. The groups for each dimension are created
+    by the RankGenerator accordingly, with the order "tp-sp-pp-cfg-lp-dp"
+    (lp placed as second-outermost, dp as outermost).
     """
 
     if backend is None:
@@ -367,23 +376,26 @@ def initialize_model_parallel(
     world_size: int = torch.distributed.get_world_size()
     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
 
+    # Calculate the total number of GPUs required for DiT (excluding VAE)
     dit_parallel_size = (
         data_parallel_size
         * classifier_free_guidance_degree
         * sequence_parallel_degree
         * pipeline_parallel_degree
         * tensor_parallel_degree
+        * latent_parallel_degree
     )
 
-    if world_size < dit_parallel_size:
+    if world_size < dit_parallel_size + vae_parallel_size:
         raise RuntimeError(
             f"world_size ({world_size}) is less than "
             f"tensor_parallel_degree ({tensor_parallel_degree}) x "
-            f"pipeline_parallel_degree ({pipeline_parallel_degree}) x"
-            f"sequence_parallel_degree ({sequence_parallel_degree}) x"
-            f"classifier_free_guidance_degree "
-            f"({classifier_free_guidance_degree}) x"
-            f"data_parallel_degree ({data_parallel_size})"
+            f"pipeline_parallel_degree ({pipeline_parallel_degree}) x "
+            f"sequence_parallel_degree ({sequence_parallel_degree}) x "
+            f"classifier_free_guidance_degree ({classifier_free_guidance_degree}) x "
+            f"data_parallel_size ({data_parallel_size}) x "
+            f"latent_parallel_degree ({latent_parallel_degree}) + "
+            f"vae_parallel_size ({vae_parallel_size})"
         )
 
     rank_generator: RankGenerator = RankGenerator(
@@ -391,9 +403,10 @@ def initialize_model_parallel(
         sequence_parallel_degree,
         pipeline_parallel_degree,
         classifier_free_guidance_degree,
-        data_parallel_size,
-        "tp-sp-pp-cfg-dp",
+        latent_parallel_degree,
+        data_parallel_size
     )
+
     global _DP
     assert _DP is None, "data parallel group is already initialized"
     _DP = init_parallel_group_coordinator(
@@ -411,6 +424,7 @@ def initialize_model_parallel(
         backend=backend,
         parallel_mode="classifier_free_guidance",
     )
+
     global _PP
     assert _PP is None, "pipeline model parallel group is already initialized"
     _PP = init_parallel_group_coordinator(
@@ -467,91 +481,18 @@ def initialize_model_parallel(
         parallel_mode="tensor",
     )
 
+    global _LP
+    assert _LP is None, "Latent parallel group is already initialized"
+    _LP = init_parallel_group_coordinator(
+        group_ranks=rank_generator.get_ranks("lp"), 
+        local_rank=get_world_group().local_rank,
+        backend=backend,
+        parallel_mode="latent",
+    )
+
     if vae_parallel_size > 0:
         init_vae_group(dit_parallel_size, vae_parallel_size, backend)
     init_dit_group(dit_parallel_size, backend)
-
-
-#
-
-
-# def initialize_model_parallel(
-#     tensor_model_parallel_size: int = 1,
-#     sequence_model_parallel_size: int = 1,
-#     data_parallel_size: int = 1,
-#     backend: str | None = None,
-# ) -> None:
-#     """
-#     Initialize model parallel groups.
-#
-#     Arguments:
-#         tensor_model_parallel_size: number of GPUs used for tensor model
-#             parallelism (used for language encoder).
-#         sequence_model_parallel_size: number of GPUs used for sequence model
-#             parallelism (used for DiT).
-#     """
-#     # Get world size and rank. Ensure some consistencies.
-#     assert (
-#         _WORLD is not None
-#     ), "world group is not initialized, please call init_distributed_environment first"
-#     world_size: int = get_world_size()
-#     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
-#     assert (
-#         world_size >= tensor_model_parallel_size
-#     ), f"world_size({world_size}) must be greater than or equal to tensor_model_parallel_size({tensor_model_parallel_size})"
-#     num_tensor_model_parallel_groups: int = world_size // tensor_model_parallel_size
-#     global _TP
-#     assert _TP is None, "tensor model parallel group is already initialized"
-#     group_ranks = []
-#     for i in range(num_tensor_model_parallel_groups):
-#         ranks = list(
-#             range(i * tensor_model_parallel_size, (i + 1) * tensor_model_parallel_size)
-#         )
-#         group_ranks.append(ranks)
-#
-#     # message queue broadcaster is only used in tensor model parallel group
-#     _TP = init_parallel_group_coordinator(
-#         group_ranks,
-#         get_world_group().local_rank,
-#         backend,
-#         use_message_queue_broadcaster=True,
-#         group_name="tp",
-#     )
-#
-#     # Build the sequence model-parallel groups.
-#     num_sequence_model_parallel_groups: int = world_size // sequence_model_parallel_size
-#     global _SP
-#     assert _SP is None, "sequence model parallel group is already initialized"
-#     group_ranks = []
-#
-#     # Since SP is incompatible with TP and PP, we can use a simpler group creation logic
-#     for i in range(num_sequence_model_parallel_groups):
-#         # Create groups of consecutive ranks
-#         ranks = list(
-#             range(
-#                 i * sequence_model_parallel_size, (i + 1) * sequence_model_parallel_size
-#             )
-#         )
-#         group_ranks.append(ranks)
-#
-#     _SP = init_parallel_group_coordinator(
-#         group_ranks, get_world_group().local_rank, backend, group_name="sp"
-#     )
-#
-#     # Build the data parallel groups.
-#     num_data_parallel_groups: int = sequence_model_parallel_size
-#     global _DP
-#     assert _DP is None, "data parallel group is already initialized"
-#     group_ranks = []
-#
-#     for i in range(num_data_parallel_groups):
-#         ranks = list(range(i, world_size, num_data_parallel_groups))
-#         group_ranks.append(ranks)
-#
-#     _DP = init_parallel_group_coordinator(
-#         group_ranks, get_world_group().local_rank, backend, group_name="dp"
-#     )
-#
 
 
 def get_sp_world_size() -> int:
@@ -590,6 +531,7 @@ def maybe_init_distributed_environment_and_model_parallel(
     enable_cfg_parallel: bool,
     ulysses_degree: int = 1,
     ring_degree: int = 1,
+    lp_size: int = 1,
     dp_size: int = 1,
     distributed_init_method: str = "env://",
     dist_timeout: int | None = None,
@@ -597,13 +539,16 @@ def maybe_init_distributed_environment_and_model_parallel(
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
     if _WORLD is not None and model_parallel_is_initialized():
-        # make sure the tp and sp sizes are correct
+        # make sure the tp, sp, lp sizes are correct
         assert (
             get_tp_world_size() == tp_size
         ), f"You are trying to initialize model parallel groups with size {tp_size}, but they are already initialized with size {get_tp_world_size()}"
         assert (
             get_sp_world_size() == sp_size
         ), f"You are trying to initialize model parallel groups with size {sp_size}, but they are already initialized with size {get_sp_world_size()}"
+        assert (
+            get_lp_world_size() == lp_size
+        ), f"You are trying to initialize latent parallel groups with size {lp_size}, but they are already initialized with size {get_lp_world_size()}"
         return
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
@@ -633,6 +578,7 @@ def maybe_init_distributed_environment_and_model_parallel(
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
         sequence_parallel_degree=sp_size,
+        latent_parallel_degree=lp_size
     )
 
     # Only set CUDA device if we're on a CUDA platform
@@ -642,8 +588,15 @@ def maybe_init_distributed_environment_and_model_parallel(
 
 
 def model_parallel_is_initialized() -> bool:
-    """Check if tensor, sequence parallel groups are initialized."""
-    return _TP is not None and _SP is not None and _DP is not None and _CFG is not None
+    """Check if tensor, sequence, data, CFG, pipeline, and latent parallel groups are initialized."""
+    return (
+        _DP is not None
+        and _CFG is not None
+        and _SP is not None
+        and _PP is not None
+        and _TP is not None
+        and _LP is not None
+    )
 
 
 _TP_STATE_PATCHED = False
@@ -1016,9 +969,26 @@ def get_classifier_free_guidance_rank():
     return get_cfg_group().rank_in_group
 
 
+# LP (Latent Parallelism)
+def get_lp_group() -> LatentParallelGroupCoordinator:
+    """Return the latent parallel group."""
+    assert _LP is not None, "latent parallel group is not initialized"
+    return _LP
+
+
+def get_lp_world_size() -> int:
+    """Return world size for the latent parallel group."""
+    return get_lp_group().world_size
+
+
+def get_lp_rank() -> int:
+    """Return my rank for the latent parallel group."""
+    return get_lp_group().rank_in_group
+
+
 # DP
 def get_dp_group() -> GroupCoordinator:
-    assert _DP is not None, "pipeline model parallel group is not initialized"
+    assert _DP is not None, "data parallel group is not initialized"
     return _DP
 
 
@@ -1050,6 +1020,7 @@ def get_dit_world_size():
         * get_sequence_parallel_world_size()
         * get_pipeline_parallel_world_size()
         * get_tensor_model_parallel_world_size()
+        * get_lp_world_size()
     )
 
 
@@ -1079,17 +1050,6 @@ def init_world_group(
         group_ranks=[ranks],
         local_rank=local_rank,
         torch_distributed_backend=backend,
-    )
-
-
-def model_parallel_is_initialized():
-    """Check if tensor and pipeline parallel groups are initialized."""
-    return (
-        _DP is not None
-        and _CFG is not None
-        and _SP is not None
-        and _PP is not None
-        and _TP is not None
     )
 
 
@@ -1137,39 +1097,20 @@ def destroy_model_parallel() -> None:
         _DP.destroy()
     _DP = None
 
+    global _CFG
+    if _CFG:
+        _CFG.destroy()
+    _CFG = None
 
-# xDit
-# def destroy_model_parallel():
-#     """Set the groups to none and destroy them."""
-#     global _DP
-#     if _DP:
-#         _DP.destroy()
-#     _DP = None
-#
-#     global _CFG
-#     if _CFG:
-#         _CFG.destroy()
-#     _CFG = None
-#
-#     global _SP
-#     if _SP:
-#         _SP.destroy()
-#     _SP = None
-#
-#     global _TP
-#     if _TP:
-#         _TP.destroy()
-#     _TP = None
-#
-#     global _PP
-#     if _PP:
-#         _PP.destroy()
-#     _PP = None
-#
-#     global _VAE
-#     if _VAE:
-#         _VAE.destroy()
-#     _VAE = None
+    global _PP
+    if _PP:
+        _PP.destroy()
+    _PP = None
+
+    global _LP
+    if _LP:
+        _LP.destroy()
+    _LP = None
 
 
 def destroy_distributed_environment():

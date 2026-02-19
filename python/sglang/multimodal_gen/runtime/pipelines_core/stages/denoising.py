@@ -40,11 +40,18 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_parallel_rank,
     get_sp_world_size,
     get_tp_group,
+    get_lp_rank,
+    get_lp_group,
+    get_lp_world_size,
     get_world_group,
     get_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
+)
+from sglang.multimodal_gen.runtime.distributed.latent_parallel import(
+    shard_latents_for_lp,
+    reconstruct_latents
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
@@ -121,6 +128,8 @@ class DenoisingStage(PipelineStage):
 
         # cfg
         self.guidance = None
+        # latent parallel
+        self.lp_overlap_ratio = self.server_args.lp_overlap_ratio
 
         # misc
         self.profiler = None
@@ -782,6 +791,13 @@ class DenoisingStage(PipelineStage):
 
     def _preprocess_sp_latents(self, batch: Req, server_args: ServerArgs):
         """Shard latents for Sequence Parallelism if applicable."""
+
+        # lp and sp are not compatible
+        lp_enabled = get_lp_world_size() > 1
+        if lp_enabled:
+            batch.did_sp_shard_latents = False
+            return 
+        
         if get_sp_world_size() <= 1:
             return
 
@@ -812,6 +828,12 @@ class DenoisingStage(PipelineStage):
         trajectory_tensor: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Gather latents after Sequence Parallelism if they were sharded."""
+
+        # lp and sp are not compatible
+        lp_enabled = get_lp_world_size() > 1
+        if lp_enabled:
+            return latents, trajectory_tensor
+
         if get_sp_world_size() > 1 and getattr(batch, "did_sp_shard_latents", False):
             latents = self.server_args.pipeline_config.gather_latents_for_sp(latents)
             if trajectory_tensor is not None:
@@ -827,6 +849,7 @@ class DenoisingStage(PipelineStage):
                     orig_s = batch.raw_latent_shape[1]
                     if trajectory_tensor.shape[2] > orig_s:
                         trajectory_tensor = trajectory_tensor[:, :, :orig_s, :]
+        
         return latents, trajectory_tensor
 
     def step_profile(self):
@@ -977,7 +1000,6 @@ class DenoisingStage(PipelineStage):
         Run the denoising loop.
         """
         # Prepare variables for the denoising loop
-
         prepared_vars = self._prepare_denoising_loop(batch, server_args)
         extra_step_kwargs = prepared_vars["extra_step_kwargs"]
         target_dtype = prepared_vars["target_dtype"]
@@ -994,6 +1016,30 @@ class DenoisingStage(PipelineStage):
         reserved_frames_mask = prepared_vars["reserved_frames_mask"]
         seq_len = prepared_vars["seq_len"]
         guidance = prepared_vars["guidance"]
+
+        # get lp informations
+        lp_world_size = get_lp_world_size()
+        lp_rank = get_lp_rank()
+        lp_group = get_lp_group()
+        lp_enabled = (
+            lp_world_size > 1
+            and latents.dim() == 5
+            and not (server_args.pipeline_config.task_type == ModelTaskType.TI2V
+                     and type(server_args.pipeline_config) is Wan2_2_TI2V_5B_Config)
+        )
+        if lp_enabled:
+            logger.info(f"Latent Parallelism enabled, world_size={lp_world_size}, overlap ratio={self.lp_overlap_ratio}")
+
+        # get patch size
+        patch_size = server_args.pipeline_config.dit_config.patch_size
+        if isinstance(patch_size, list):
+            patch_size = tuple(patch_size)
+        if isinstance(patch_size, int):
+            patch_size_t = getattr(
+                server_args.pipeline_config.dit_config, "patch_size_t", None
+            )
+            if patch_size_t is not None:
+                patch_size = (patch_size_t, patch_size, patch_size)
 
         # Initialize lists for ODE trajectory
         trajectory_timesteps: list[torch.Tensor] = []
@@ -1031,8 +1077,24 @@ class DenoisingStage(PipelineStage):
                             )
                         )
 
+                        if lp_enabled:
+                            if lp_group.is_first_rank:
+                                sharded_all, partition_info = shard_latents_for_lp(
+                                    latents, patch_size, i + 1, self.lp_overlap_ratio
+                                )
+                            else:
+                                sharded_all = None
+                                partition_info = None
+                            
+                            local_latents = lp_group.scatter_latents(
+                                sharded_all, src=lp_group.first_rank
+                            )
+                        else:
+                            local_latents = latents
+
+
                         # Expand latents for I2V
-                        latent_model_input = latents.to(target_dtype)
+                        latent_model_input = local_latents.to(target_dtype)
                         if batch.image_latent is not None:
                             assert (
                                 not server_args.pipeline_config.task_type
@@ -1077,7 +1139,7 @@ class DenoisingStage(PipelineStage):
                             neg_cond_kwargs=neg_cond_kwargs,
                             server_args=server_args,
                             guidance=guidance,
-                            latents=latents,
+                            latents=local_latents,
                         )
 
                         # Save noise_pred to batch for external access (e.g., ComfyUI)
@@ -1085,17 +1147,32 @@ class DenoisingStage(PipelineStage):
                             batch.noise_pred = noise_pred
 
                         # Compute the previous noisy sample
-                        latents = self.scheduler.step(
+                        local_latents = self.scheduler.step(
                             model_output=noise_pred,
                             timestep=t_device,
-                            sample=latents,
+                            sample=local_latents,
                             **extra_step_kwargs,
                             return_dict=False,
                         )[0]
 
-                        latents = self.post_forward_for_ti2v_task(
-                            batch, server_args, reserved_frames_mask, latents, z
-                        )
+                        if not lp_enabled:
+                            latents = self.post_forward_for_ti2v_task(
+                                batch, server_args, reserved_frames_mask, local_latents, z
+                            )
+
+                        # lp reconstruction
+                        if lp_enabled:
+                            gathered = lp_group.gather_latents(
+                                local_latents, dst=lp_group.first_rank
+                            )
+                            if lp_group.is_first_rank:
+                                latents = reconstruct_latents(
+                                    gathered, partition_info
+                                )
+                            else:
+                                latents = local_latents
+                        else:
+                            latents = local_latents
 
                         # save trajectory latents if needed
                         if batch.return_trajectory_latents:
@@ -1112,6 +1189,9 @@ class DenoisingStage(PipelineStage):
 
                         if not is_warmup:
                             self.step_profile()
+
+        if lp_enabled and not lp_group.is_first_rank:
+            return batch
 
         denoising_end_time = time.time()
 

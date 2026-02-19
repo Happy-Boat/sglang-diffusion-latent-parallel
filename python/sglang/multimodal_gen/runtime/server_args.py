@@ -257,10 +257,13 @@ class ServerArgs:
     # Parallelism
     num_gpus: int = 1
     tp_size: Optional[int] = None
-    sp_degree: Optional[int] = None
     # sequence parallelism
+    sp_degree: Optional[int] = None
     ulysses_degree: Optional[int] = None
     ring_degree: Optional[int] = None
+    # latent parallelism
+    lp_size: Optional[int] = 1
+    lp_overlap_ratio: float = 1.0
     # data parallelism
     # number of data parallelism groups
     dp_size: int = 1
@@ -494,7 +497,7 @@ class ServerArgs:
 
         # adjust sp_degree: allocate all remaining GPUs after TP and DP
         if self.sp_degree is None:
-            num_gpus_per_group = self.dp_size * self.tp_size
+            num_gpus_per_group = self.dp_size * self.tp_size * self.lp_size
             if self.enable_cfg_parallel:
                 num_gpus_per_group *= 2
             if self.num_gpus % num_gpus_per_group == 0:
@@ -708,6 +711,18 @@ class ServerArgs:
             type=int,
             default=ServerArgs.dp_size,
             help="The data parallelism size.",
+        )
+        parser.add_argument(
+            "--lp-size",
+            type=int,
+            default=ServerArgs.lp_size,
+            help="Latent parallelism degree. If >1, enables latent parallelism.",
+        )
+        parser.add_argument(
+            "--lp-overlap-ratio",
+            type=float,
+            default=ServerArgs.lp_overlap_ratio,
+            help="Overlap ratio for latent parallelism (r in paper). Default 1.0.",
         )
 
         parser.add_argument(
@@ -1133,13 +1148,13 @@ class ServerArgs:
         if self.dp_size > 1:
             raise ValueError("DP is not yet supported")
 
-        num_gpus_per_group = self.dp_size * self.tp_size
+        num_gpus_per_group = self.dp_size * self.tp_size * self.lp_size
         if self.enable_cfg_parallel:
             num_gpus_per_group *= 2
 
         if self.num_gpus % num_gpus_per_group != 0:
             raise ValueError(
-                f"num_gpus ({self.num_gpus}) must be divisible by (dp_size * tp_size{' * 2' if self.enable_cfg_parallel else ''}) = {num_gpus_per_group}"
+                f"num_gpus ({self.num_gpus}) must be divisible by (dp_size * tp_size * lp_size{' * 2' if self.enable_cfg_parallel else ''}) = {num_gpus_per_group}"
             )
 
         if self.sp_degree != self.ring_degree * self.ulysses_degree:

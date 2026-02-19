@@ -290,6 +290,14 @@ class Scheduler:
                 src=self.worker.tp_group.ranks[0],
             )
 
+        if self.server_args.lp_size != 1:
+            recv_reqs = broadcast_pyobj(
+                recv_reqs,
+                self.worker.lp_group.rank,
+                self.worker.lp_cpu_group,
+                src=self.worker.lp_group.ranks[0],
+            )
+
         assert recv_reqs is not None
 
         return recv_reqs

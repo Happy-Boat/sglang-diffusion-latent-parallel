@@ -169,31 +169,47 @@ class RankGenerator(object):
         sp: int,
         pp: int,
         cfg: int,
+        lp: int,
         dp: int,
-        order: str,
+        order: str = "tp-sp-pp-cfg-lp-dp",  
         rank_offset: int = 0,
     ) -> None:
+        """
+        Args:
+            tp: tensor parallel size
+            sp: sequence parallel size
+            pp: pipeline parallel size
+            cfg: classifier-free guidance parallel size
+            lp: latent parallel size 
+            dp: data parallel size
+            order: string specifying the nesting order of dimensions, from innermost to outermost.
+                   Default: "tp-sp-pp-cfg-lp-dp" 
+            rank_offset: offset added to all generated ranks (used for global rank shifting)
+        """
         self.tp = tp
         self.sp = sp
         self.pp = pp
         self.cfg = cfg
+        self.lp = lp
         self.dp = dp
         self.rank_offset = rank_offset
-        self.world_size = tp * sp * pp * cfg * dp
+        self.world_size = tp * sp * pp * cfg * lp * dp
 
         self.name_to_size = {
             "tp": self.tp,
             "sp": self.sp,
             "pp": self.pp,
             "cfg": self.cfg,
+            "lp": self.lp,    
             "dp": self.dp,
         }
         order = order.lower()
 
+        # Automatically append any missing dimensions to the order
         for name in self.name_to_size.keys():
             if name not in order and self.name_to_size[name] != 1:
                 raise RuntimeError(
-                    f"The size of ({name}) is ({self.name_to_size[name]}), but you haven't specified the order ({self.order})."
+                    f"The size of ({name}) is ({self.name_to_size[name]}), but it is not specified in the order ({order})."
                 )
             elif name not in order:
                 order = order + "-" + name

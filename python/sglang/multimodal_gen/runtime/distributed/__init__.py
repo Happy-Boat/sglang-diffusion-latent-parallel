@@ -17,6 +17,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tp_group,
     get_tp_rank,
     get_tp_world_size,
+    get_lp_group,
+    get_lp_rank,
+    get_lp_world_size,
     get_world_group,
     get_world_rank,
     get_world_size,
@@ -53,6 +56,10 @@ __all__ = [
     "get_tp_group",
     "get_tp_rank",
     "get_tp_world_size",
+    # Latent parallel group
+    "get_lp_group",
+    "get_lp_rank",
+    "get_lp_world_size",
     # Get torch device
     "get_local_torch_device",
 ]

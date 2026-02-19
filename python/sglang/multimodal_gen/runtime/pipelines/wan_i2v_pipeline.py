@@ -33,6 +33,10 @@ from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multi
     FlowUniPCMultistepScheduler,
 )
 
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
+
 logger = init_logger(__name__)
 
 
@@ -50,9 +54,16 @@ class WanImageToVideoPipeline(LoRAPipeline, ComposedPipelineBase):
     ]
 
     def initialize_pipeline(self, server_args: ServerArgs):
-        self.modules["scheduler"] = FlowUniPCMultistepScheduler(
-            shift=server_args.pipeline_config.flow_shift
-        )
+        if server_args.lp_size == 1: 
+            # We use UniPCMScheduler from Wan2.1 official repo, not the one in diffusers.
+            self.modules["scheduler"] = FlowUniPCMultistepScheduler(
+                shift=server_args.pipeline_config.flow_shift
+            )
+        else:
+            # latent parallelism shard latent in different dims, which is incompatible with multistep scheduler.
+            self.modules["scheduler"] = FlowMatchEulerDiscreteScheduler(
+                shift=server_args.pipeline_config.flow_shift
+            )
 
     def create_pipeline_stages(self, server_args: ServerArgs):
         """Set up pipeline stages with proper dependency injection."""
