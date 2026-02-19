@@ -10,6 +10,16 @@
 
 </div>
 
+> **⚠️ Derived Work Notice**  
+> 
+> This repository is an **extension of [sglang](https://github.com/sgl-project/sglang)** that implements the paper **[Communication-Efficient Serving for Video Diffusion Models with Latent Parallelism](https://arxiv.org/pdf/2512.07350)**.  
+> 
+> We have added **Latent Parallelism (LP)** to drastically reduce communication overhead when serving video diffusion models on multiple GPUs.  
+> 
+> All results reported here are reproduced on the WAN2.1-1.3B diffusion model (WAN-AI/WAN2.1-1.3B).
+> 
+> All modifications to the original sglang code are distributed under the Apache 2.0 License, with original copyright notices retained. See [LICENSE](./LICENSE) for details.
+
 --------------------------------------------------------------------------------
 
 <p align="center">
@@ -23,7 +33,7 @@
 
 ## News
 - [2026/01] 🔥 SGLang Diffusion accelerates video and image generation ([blog](https://lmsys.org/blog/2026-01-16-sglang-diffusion/)).
-- [2025/12] SGLang provides day-0 support for latest open models ([MiMo-V2-Flash](https://lmsys.org/blog/2025-12-16-mimo-v2-flash/), [Nemotron 3 Nano](https://lmsys.org/blog/2025-12-15-run-nvidia-nemotron-3-nano/), [Mistral Large 3](https://github.com/sgl-project/sglang/pull/14213), [LLaDA 2.0 Diffusion LLM](https://lmsys.org/blog/2025-12-19-diffusion-llm/), [MiniMax M2](https://lmsys.org/blog/2025-11-04-miminmax-m2/)).
+- [2025/12] SGLang provides day‑0 support for latest open models ([MiMo-V2-Flash](https://lmsys.org/blog/2025-12-16-mimo-v2-flash/), [Nemotron 3 Nano](https://lmsys.org/blog/2025-12-15-run-nvidia-nemotron-3-nano/), [Mistral Large 3](https://github.com/sgl-project/sglang/pull/14213), [LLaDA 2.0 Diffusion LLM](https://lmsys.org/blog/2025-12-19-diffusion-llm/), [MiniMax M2](https://lmsys.org/blog/2025-11-04-miminmax-m2/)).
 - [2025/10] 🔥 SGLang now runs natively on TPU with the SGLang-Jax backend ([blog](https://lmsys.org/blog/2025-10-29-sglang-jax/)).
 - [2025/09] Deploying DeepSeek on GB200 NVL72 with PD and Large Scale EP (Part II): 3.8x Prefill, 4.8x Decode Throughput ([blog](https://lmsys.org/blog/2025-09-25-gb200-part-2/)).
 - [2025/09] SGLang Day 0 Support for DeepSeek-V3.2 with Sparse Attention ([blog](https://lmsys.org/blog/2025-09-29-deepseek-V32/)).
@@ -64,25 +74,53 @@ Its core features include:
 - **Active Community**: SGLang is open-source and supported by a vibrant community with widespread industry adoption, powering over 400,000 GPUs worldwide.
 - **RL & Post-Training Backbone**: SGLang is a proven rollout backend across the world, with native RL integrations and adoption by well-known post-training frameworks such as [**AReaL**](https://github.com/inclusionAI/AReaL), [**Miles**](https://github.com/radixark/miles), [**slime**](https://github.com/THUDM/slime), [**Tunix**](https://github.com/google/tunix), [**verl**](https://github.com/volcengine/verl) and more.
 
-## Getting Started
-- [Install SGLang](https://docs.sglang.io/get_started/install.html)
-- [Quick Start](https://docs.sglang.io/basic_usage/send_request.html)
-- [Backend Tutorial](https://docs.sglang.io/basic_usage/openai_api_completions.html)
-- [Frontend Tutorial](https://docs.sglang.io/references/frontend/frontend_tutorial.html)
-- [Contribution Guide](https://docs.sglang.io/developer_guide/contribution_guide.html)
+## ✨ New Feature: Latent Parallelism (LP)
 
-## Benchmark and Performance
-Learn more in the release blogs: [v0.2 blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/), [v0.3 blog](https://lmsys.org/blog/2024-09-04-sglang-v0-3/), [v0.4 blog](https://lmsys.org/blog/2024-12-04-sglang-v0-4/), [Large-scale expert parallelism](https://lmsys.org/blog/2025-05-05-large-scale-ep/), [GB200 rack-scale parallelism](https://lmsys.org/blog/2025-09-25-gb200-part-2/).
+This repository extends SGLang with **Latent Parallelism**, a parallelism strategy specifically designed for video diffusion models (VDMs). LP dramatically reduces inter-GPU communication during multi-GPU serving while maintaining generation quality.
 
-## Adoption and Sponsorship
-SGLang has been deployed at large scale, generating trillions of tokens in production each day. It is trusted and adopted by a wide range of leading enterprises and institutions, including xAI, AMD, NVIDIA, Intel, LinkedIn, Cursor, Oracle Cloud, Google Cloud, Microsoft Azure, AWS, Atlas Cloud, Voltage Park, Nebius, DataCrunch, Novita, InnoMatrix, MIT, UCLA, the University of Washington, Stanford, UC Berkeley, Tsinghua University, Jam & Tea Studios, Baseten, and other major technology organizations across North America and Asia.
-As an open-source LLM inference engine, SGLang has become the de facto industry standard, with deployments running on over 400,000 GPUs worldwide.
-SGLang is currently hosted under the non-profit open-source organization [LMSYS](https://lmsys.org/about/).
+### Key Techniques
 
-<img src="https://raw.githubusercontent.com/sgl-project/sgl-learning-materials/refs/heads/main/slides/adoption.png" alt="logo" width="800" margin="10px"></img>
+- **Dynamic Rotating Partition** – The latent tensor is partitioned along different dimensions (temporal, height, width) across denoising timesteps, ensuring that every region eventually receives full spatio-temporal context.
+- **Patch‑Aligned Overlapping Partition** – Partitions are aligned with the internal visual patches of the diffusion transformer, and overlapping regions are introduced to prevent boundary artifacts.
+- **Position‑Aware Latent Reconstruction** – Overlapping predictions are stitched together using adaptive weighting based on each position’s distance from the partition core.
 
-## Contact Us
-For enterprises interested in adopting or deploying SGLang at scale, including technical consulting, sponsorship opportunities, or partnership inquiries, please contact us at sglang@lmsys.org
+### Performance
 
-## Acknowledgment
-We learned the design and reused code from the following projects: [Guidance](https://github.com/guidance-ai/guidance), [vLLM](https://github.com/vllm-project/vllm), [LightLLM](https://github.com/ModelTC/lightllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [Outlines](https://github.com/outlines-dev/outlines), and [LMQL](https://github.com/eth-sri/lmql).
+Experiments on EvalCrafter, T2V‑CompBench, and VBench show that LP reduces communication overhead by up to **97%** compared to naive model parallelism and pipeline parallelism, while achieving video quality on par with centralized generation.
+
+For detailed methodology and results, please refer to the original paper:  
+[Communication-Efficient Serving for Video Diffusion Models with Latent Parallelism](https://arxiv.org/pdf/2512.07350) (Wu et al., arXiv:2512.07350).
+
+## 🚀 Getting Started with LP
+
+### Installation
+Follow the original [SGLang installation guide](https://docs.sglang.io/get_started/install.html). Then clone this repository and install:
+
+```bash
+git clone https://github.com/Happy-Boat/sglang-diffusion-latent-parallel.git
+cd sglang-diffusion-latent-parallel
+pip install -e "python"
+pip install -e "python[diffusion]"
+```
+
+## 📄 License & Attribution
+- This project includes code from the original [SGLang](https://github.com/sgl-project/sglang) project, which is licensed under the Apache 2.0 License. The original copyright notices are retained in the source files.
+- All new code contributed for Latent Parallelism is also licensed under Apache 2.0 (see [LICENSE](./LICENSE)).
+- If you use this implementation in your research, please cite both the original SGLang project and the Latent Parallelism paper:
+
+```bibtex
+@article{wu2025latentparallelism,
+  title={Communication-Efficient Serving for Video Diffusion Models with Latent Parallelism},
+  author={Zhiyuan Wu and Shuai Wang and Li Chen and Kaihui Gao and Dan Li and Yanyu Ren and Qiming Zhang and Yong Wang},
+  journal={arXiv preprint arXiv:2512.07350},
+  year={2025}
+}
+```
+
+## Contact
+For questions about this LP extension, please open an issue in this repository. For general SGLang inquiries, refer to the [original contact channels](https://github.com/sgl-project/sglang#contact-us).
+
+---
+
+**Acknowledgment**  
+We thank the SGLang team and the authors of the original paper for their foundational work. This implementation would not have been possible without their contributions.
