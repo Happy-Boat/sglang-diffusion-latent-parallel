@@ -1066,6 +1066,10 @@ class DenoisingStage(PipelineStage):
                         timings=batch.timings,
                         perf_dump_path_provided=batch.perf_dump_path is not None,
                     ):
+                        if i < 10:
+                            lp_enabled = False
+                        else:
+                            lp_enabled = True
                         t_int = int(t_host.item())
                         t_device = timesteps[i]
                         current_model, current_guidance_scale = (
